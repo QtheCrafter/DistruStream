@@ -1,0 +1,28 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: distrustream
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      DATA_DIR: /app/data
+      DB_DIR: /app/data/db
+      UPLOADS_DIR: /app/data/uploads
+      HLS_DIR: /app/data/hls
+      CLIENT_DIST_DIR: /app/client/dist
+    ports:
+      - "127.0.0.1:${PORT:-3000}:3000"
+    volumes:
+      - ./data/db:/app/data/db
+      - ./data/uploads:/app/data/uploads
+      - ./data/hls:/app/data/hls
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
