@@ -1,31 +1,147 @@
-# DistruStream Production Nginx Site Configuration (Ubuntu + Certbot Ready)
+# DistruStream Production Nginx Site Configuration (Ubuntu + TLS / Certbot Ready)
 #
 # Install:
+#   sudo cp /var/www/live-stream/nginx/security-headers.conf.example /etc/nginx/snippets/distrustream-security-headers.conf
 #   sudo cp /var/www/live-stream/nginx/site.conf.example /etc/nginx/sites-available/live-stream
 #   sudo nano /etc/nginx/sites-available/live-stream   # Replace stream.example.com and paths if needed
 #   sudo ln -s /etc/nginx/sites-available/live-stream /etc/nginx/sites-enabled/
+#
+# First-time TLS certificate bootstrap (before ssl_certificate files exist):
+#   sudo mkdir -p /var/www/certbot
+#   # Issue the cert using standalone/webroot first (or temporarily comment out the 443 server block while running certbot --webroot -w /var/www/certbot -d stream.example.com)
 #   sudo nginx -t && sudo systemctl reload nginx
-#   sudo certbot --nginx -d stream.example.com
+#
+# Nginx < 1.25.1 compatibility (including Ubuntu 22.04 Nginx 1.18 and Ubuntu 24.04 Nginx 1.24):
+#   Remove `http2 on;` and change `listen 443 ssl;` / `listen [::]:443 ssl;`
+#   to `listen 443 ssl http2;` / `listen [::]:443 ssl http2;`.
+#
+# Behind Cloudflare or another reverse proxy hop:
+#   Configure `set_real_ip_from <proxy-cidr>;` and `real_ip_header CF-Connecting-IP;`
+#   (or `X-Forwarded-For`) and adjust Express `trust proxy` accordingly so login
+#   and Nginx rate limits key on the real client IP.
 
+# --- http {} context definitions ---
 map $http_upgrade $connection_upgrade {
     default upgrade;
     ''      close;
 }
 
+upstream distrustream_backend {
+    server 127.0.0.1:3000;
+    keepalive 16;
+}
+
+limit_req_zone $binary_remote_addr zone=distrustream_login:10m rate=10r/m;
+limit_req_zone $binary_remote_addr zone=distrustream_api:10m rate=10r/s;
+limit_conn_zone $binary_remote_addr zone=distrustream_hls_conn:10m;
+limit_conn_zone $binary_remote_addr zone=distrustream_ws_conn:10m;
+
+# Optional catch-all block to drop requests with unknown Host headers on port 80:
+# server {
+#     listen 80 default_server;
+#     listen [::]:80 default_server;
+#     server_name _;
+#     return 444;
+# }
+
+# --- HTTP (port 80): ACME challenge + redirect to HTTPS ---
 server {
     listen 80;
     listen [::]:80;
     server_name stream.example.com;
+    server_tokens off;
 
-    # Allow large video uploads (up to 10 GB) streamed directly to Express without Nginx disk buffering
-    client_max_body_size 10G;
-    client_body_timeout 3600s;
+    location /.well-known/acme-challenge/ {
+        root /var/www/certbot;
+    }
 
-    # Direct static serving of transcoded HLS playlists, .ts segments, and thumbnails
-    # Using `root /var/www/live-stream/data` resolves `/hls/...` to `/var/www/live-stream/data/hls/...`
-    # and inherits cleanly into the nested regex caching blocks below.
+    location / {
+        return 301 https://stream.example.com$request_uri;
+    }
+}
+
+# --- HTTPS (port 443): Production site ---
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    # Nginx 1.25.1+; on Nginx < 1.25.1 (including Ubuntu 22.04 Nginx 1.18 and Ubuntu 24.04 Nginx 1.24),
+    # remove this line and use `listen 443 ssl http2;` / `listen [::]:443 ssl http2;` above.
+    http2 on;
+
+    server_name stream.example.com;
+    server_tokens off;
+
+    # TLS 1.2 / 1.3 (Let's Encrypt paths)
+    ssl_certificate /etc/letsencrypt/live/stream.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/stream.example.com/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers off;
+    ssl_session_cache shared:SSL:10m;
+    ssl_session_timeout 1d;
+    ssl_session_tickets off;
+
+    # Security headers (includes HSTS — HTTPS server block only)
+    include /etc/nginx/snippets/distrustream-security-headers.conf;
+
+    # Strip upstream copies of the 6 Express-emitted security headers to prevent
+    # duplicate headers on proxied responses. Any child location defining its own
+    # `proxy_hide_header` (such as `/assets/`) discards these and must repeat all 6.
+    proxy_hide_header X-Content-Type-Options;
+    proxy_hide_header X-Frame-Options;
+    proxy_hide_header Referrer-Policy;
+    proxy_hide_header Permissions-Policy;
+    proxy_hide_header Cross-Origin-Opener-Policy;
+    proxy_hide_header Content-Security-Policy;
+
+    # Conservative global body size and timeouts (upload override is scoped below)
+    client_max_body_size 64k;
+    client_body_timeout 15s;
+    client_header_timeout 15s;
+    send_timeout 30s;
+
+    limit_req_status 429;
+    limit_conn_status 429;
+
+    # Static file delivery & descriptor cache tuning
+    sendfile on;
+    tcp_nopush on;
+    open_file_cache max=1000 inactive=60s;
+    open_file_cache_valid 30s;
+    open_file_cache_min_uses 2;
+    # Note: open_file_cache_errors caches 404 (ENOENT) lookups for 30s (open_file_cache_valid)
+    open_file_cache_errors on;
+
+    # Gzip compression (never include already-compressed .ts video or .jpg thumbnails)
+    gzip on;
+    gzip_vary on;
+    gzip_proxied any;
+    gzip_comp_level 5;
+    gzip_min_length 256;
+    gzip_types
+        text/plain
+        text/css
+        text/javascript
+        application/javascript
+        application/json
+        application/vnd.apple.mpegurl
+        application/x-mpegurl
+        image/svg+xml;
+
+    # Block dotfiles everywhere
+    location ~ /\. {
+        deny all;
+    }
+
+    # Direct static serving of transcoded HLS playlists, .ts segments, and thumbnails.
+    # Uses `root /var/www/live-stream/data` so `/hls/...` maps cleanly to
+    # `/var/www/live-stream/data/hls/...` without `alias` traversal quirks.
+    # Same-origin by default (no wildcard Access-Control-Allow-Origin: *).
+    # If cross-origin playback is intentionally required, add an exact origin allowlist.
     location /hls/ {
         root /var/www/live-stream/data;
+        # Optional symlink hardening:
+        # disable_symlinks if_not_owner from=/var/www/live-stream/data/hls;
+        limit_conn distrustream_hls_conn 32;
 
         types {
             application/vnd.apple.mpegurl m3u8;
@@ -34,43 +150,131 @@ server {
         }
         default_type application/octet-stream;
 
-        add_header Access-Control-Allow-Origin "*" always;
-        add_header Access-Control-Allow-Methods "GET, HEAD, OPTIONS" always;
-        add_header Access-Control-Allow-Headers "Range, Origin, Accept" always;
-
-        if ($request_method = OPTIONS) {
-            return 204;
+        # Deny dotfiles inside /hls/ before checking media extensions
+        location ~ /\. {
+            deny all;
         }
 
         # Short / no-cache for HLS manifests
-        location ~* \.m3u8$ {
+        location ~* ^/hls/.+\.m3u8$ {
+            limit_except GET HEAD {
+                deny all;
+            }
+            include /etc/nginx/snippets/distrustream-security-headers.conf;
             add_header Cache-Control "no-cache, no-store, must-revalidate" always;
-            add_header Access-Control-Allow-Origin "*" always;
-            add_header Access-Control-Allow-Methods "GET, HEAD, OPTIONS" always;
-            add_header Access-Control-Allow-Headers "Range, Origin, Accept" always;
-            expires -1;
         }
 
         # Long immutable cache for transcoded .ts video segments
-        location ~* \.ts$ {
-            add_header Cache-Control "public, max-age=31536000, immutable" always;
-            add_header Access-Control-Allow-Origin "*" always;
-            add_header Access-Control-Allow-Methods "GET, HEAD, OPTIONS" always;
-            add_header Access-Control-Allow-Headers "Range, Origin, Accept" always;
-            expires 1y;
+        location ~* ^/hls/.+\.ts$ {
+            limit_except GET HEAD {
+                deny all;
+            }
+            include /etc/nginx/snippets/distrustream-security-headers.conf;
+            add_header Cache-Control "public, max-age=31536000, immutable";
         }
 
         # Moderate cache for generated video thumbnails
-        location ~* \.(jpg|jpeg)$ {
-            add_header Cache-Control "public, max-age=86400" always;
-            add_header Access-Control-Allow-Origin "*" always;
-            expires 1d;
+        location ~* ^/hls/.+\.(jpg|jpeg)$ {
+            limit_except GET HEAD {
+                deny all;
+            }
+            include /etc/nginx/snippets/distrustream-security-headers.conf;
+            add_header Cache-Control "public, max-age=86400";
         }
+
+        # Reject all other paths/extensions under /hls/
+        return 404;
+    }
+
+    # Hashed Vite static assets (keepalive proxy + single immutable Cache-Control header)
+    location /assets/ {
+        proxy_pass http://distrustream_backend;
+        proxy_http_version 1.1;
+
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        # Defining proxy_hide_header here discards server-level inherited rules,
+        # so repeat all 6 security headers alongside Cache-Control.
+        proxy_hide_header X-Content-Type-Options;
+        proxy_hide_header X-Frame-Options;
+        proxy_hide_header Referrer-Policy;
+        proxy_hide_header Permissions-Policy;
+        proxy_hide_header Cross-Origin-Opener-Policy;
+        proxy_hide_header Content-Security-Policy;
+        proxy_hide_header Cache-Control;
+        include /etc/nginx/snippets/distrustream-security-headers.conf;
+        add_header Cache-Control "public, max-age=31536000, immutable";
+
+        proxy_read_timeout 60s;
+        proxy_send_timeout 60s;
+    }
+
+    # Strict rate limit on admin login (case-insensitive, optional trailing slash
+    # to match Express 4 default routing and prevent bypassing via /api/auth/login/)
+    location ~* ^/api/auth/login/?$ {
+        limit_req zone=distrustream_login burst=5 nodelay;
+
+        proxy_pass http://distrustream_backend;
+        proxy_http_version 1.1;
+
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        proxy_read_timeout 30s;
+        proxy_send_timeout 30s;
+    }
+
+    # Streaming video upload endpoint (scoped 10250m limit = 10 GiB + 10 MiB multipart overhead)
+    location = /api/videos/upload {
+        limit_req zone=distrustream_api burst=5 nodelay;
+
+        client_max_body_size 10250m;
+        client_body_timeout 3600s;
+
+        proxy_pass http://distrustream_backend;
+        proxy_http_version 1.1;
+
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        proxy_request_buffering off;
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+
+    # General REST API with moderate per-IP rate limit
+    location /api/ {
+        limit_req zone=distrustream_api burst=30 nodelay;
+
+        proxy_pass http://distrustream_backend;
+        proxy_http_version 1.1;
+
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        proxy_read_timeout 120s;
+        proxy_send_timeout 120s;
     }
 
     # Socket.IO WebSocket & polling proxy
     location /socket.io/ {
-        proxy_pass http://127.0.0.1:3000;
+        limit_conn distrustream_ws_conn 20;
+
+        proxy_pass http://distrustream_backend;
         proxy_http_version 1.1;
 
         proxy_set_header Upgrade $http_upgrade;
@@ -85,27 +289,12 @@ server {
         proxy_send_timeout 86400s;
     }
 
-    # Streaming video upload endpoint (disable request buffering so progress updates in real time)
-    location /api/videos/upload {
-        proxy_pass http://127.0.0.1:3000;
-        proxy_http_version 1.1;
-
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-
-        proxy_request_buffering off;
-        proxy_buffering off;
-        proxy_read_timeout 3600s;
-        proxy_send_timeout 3600s;
-    }
-
-    # Application API & React Frontend
+    # React SPA & fallback
     location / {
-        proxy_pass http://127.0.0.1:3000;
+        proxy_pass http://distrustream_backend;
         proxy_http_version 1.1;
 
+        proxy_set_header Connection "";
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;

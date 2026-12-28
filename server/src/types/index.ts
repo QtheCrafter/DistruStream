@@ -29,6 +29,36 @@ export interface VideoRecord {
   updatedAt: string;
 }
 
+export interface AdminVideoRecord {
+  id: string;
+  title: string;
+  originalFilename: string;
+  hasRawFile: boolean;
+  fileSizeBytes: number;
+  duration: number;
+  sourceWidth: number;
+  sourceHeight: number;
+  hasAudio: boolean;
+  hlsPath: string | null;
+  thumbnailPath: string | null;
+  hlsUrl: string | null;
+  thumbnailUrl: string | null;
+  renditions: string[];
+  status: VideoStatus;
+  errorLog: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SessionRecord {
+  jti: string;
+  username: string;
+  credFingerprint: string;
+  createdAt: string;
+  expiresAt: number;
+  revokedAt: number | null;
+}
+
 export interface StreamStateRecord {
   status: StreamStatus;
   activeVideoId: string | null;
@@ -76,4 +106,9 @@ export interface TranscodeProgressPayload {
 export interface AdminUserPayload {
   username: string;
   role: 'admin';
+}
+
+export interface AdminTokenPayload extends AdminUserPayload {
+  jti: string;
+  exp: number;
 }

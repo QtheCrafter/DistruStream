@@ -37,31 +37,32 @@ export function AdminLoginPage() {
   };
 
   return (
-    <div className="flex min-h-screen flex-col items-center justify-center bg-[#0b0d12] px-4 py-12 text-zinc-100">
+    <div className="flex min-h-screen flex-col items-center justify-center bg-canvas px-4 py-12 text-fg">
       <div className="w-full max-w-sm">
         <div className="mb-6 flex flex-col items-center text-center">
-          <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-violet-600/20 text-violet-400 ring-1 ring-violet-500/35">
-            <Radio className="h-6 w-6" />
-          </div>
-          <h1 className="text-xl font-bold tracking-tight text-white">DistruStream Admin</h1>
-          <p className="mt-1 text-xs text-zinc-400">
+          <Radio className="mb-3 h-5 w-5 text-fg" aria-hidden="true" />
+          <h1 className="text-xl font-semibold tracking-tight text-fg">DistruStream Admin</h1>
+          <p className="mt-1 text-xs text-fg-secondary">
             Sign in to manage uploads and control the live broadcast.
           </p>
         </div>
 
         <form
           onSubmit={(e) => void handleSubmit(e)}
-          className="rounded-2xl border border-white/10 bg-[#12161f] p-6 shadow-2xl"
+          className="rounded-lg border border-line bg-surface p-6"
         >
           {error && (
-            <div className="mb-4 rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-300">
+            <div
+              role="alert"
+              className="mb-4 rounded-md border border-danger-border bg-danger-bg px-3.5 py-2.5 text-xs text-danger-fg"
+            >
               {error}
             </div>
           )}
 
           <div className="space-y-4">
             <div>
-              <label htmlFor="username" className="mb-1.5 block text-xs font-medium text-zinc-300">
+              <label htmlFor="username" className="mb-1.5 block text-xs font-medium text-fg-secondary">
                 Username
               </label>
               <input
@@ -72,12 +73,12 @@ export function AdminLoginPage() {
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
                 placeholder="admin"
-                className="w-full rounded-xl border border-white/10 bg-[#0b0d12] px-3.5 py-2.5 text-sm text-white outline-none focus:border-violet-500"
+                className="w-full rounded-md border border-line bg-canvas px-3 py-2 text-sm text-fg placeholder:text-fg-muted focus:border-line-strong"
               />
             </div>
 
             <div>
-              <label htmlFor="password" className="mb-1.5 block text-xs font-medium text-zinc-300">
+              <label htmlFor="password" className="mb-1.5 block text-xs font-medium text-fg-secondary">
                 Password
               </label>
               <input
@@ -88,7 +89,7 @@ export function AdminLoginPage() {
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="••••••••••••"
-                className="w-full rounded-xl border border-white/10 bg-[#0b0d12] px-3.5 py-2.5 text-sm text-white outline-none focus:border-violet-500"
+                className="w-full rounded-md border border-line bg-canvas px-3 py-2 text-sm text-fg placeholder:text-fg-muted focus:border-line-strong"
               />
             </div>
           </div>
@@ -96,9 +97,9 @@ export function AdminLoginPage() {
           <button
             type="submit"
             disabled={submitting}
-            className="mt-6 flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl bg-violet-600 px-4 py-2.5 text-sm font-semibold text-white shadow-lg shadow-violet-950/50 transition hover:bg-violet-500 disabled:opacity-50"
+            className="mt-6 flex w-full cursor-pointer items-center justify-center gap-2 rounded-md bg-accent px-4 py-2.5 text-sm font-semibold text-accent-fg transition-colors hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-45"
           >
-            <Lock className="h-4 w-4" />
+            <Lock className="h-4 w-4" aria-hidden="true" />
             {submitting ? 'Signing in…' : 'Sign In'}
           </button>
         </form>
@@ -106,9 +107,9 @@ export function AdminLoginPage() {
         <div className="mt-6 text-center">
           <Link
             to="/"
-            className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-400 transition hover:text-zinc-200"
+            className="inline-flex items-center gap-1.5 text-xs font-medium text-fg-secondary transition-colors hover:text-fg"
           >
-            <ArrowLeft className="h-3.5 w-3.5" />
+            <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
             Back to Live Stream
           </Link>
         </div>

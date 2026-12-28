@@ -7,12 +7,22 @@ import {
   Radio,
   RefreshCw,
   Settings,
-  Users,
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { StreamSyncPayload } from '../types';
+
+const MAX_HLS_RETRIES = 3;
+
+function isNotAllowedError(err: unknown): boolean {
+  return (
+    typeof err === 'object' &&
+    err !== null &&
+    'name' in err &&
+    (err as { name?: unknown }).name === 'NotAllowedError'
+  );
+}
 
 export interface SyncSignal {
   payload: StreamSyncPayload;
@@ -29,14 +39,12 @@ interface QualityOption {
 
 interface VideoPlayerProps {
   syncSignal: SyncSignal | null;
-  viewerCount: number;
   mode?: 'viewer' | 'admin-preview';
   onRequestResync?: () => void;
 }
 
-export function VideoPlayer({
+export const VideoPlayer = memo(function VideoPlayer({
   syncSignal,
-  viewerCount,
   mode = 'viewer',
   onRequestResync,
 }: VideoPlayerProps) {
@@ -46,6 +54,8 @@ export function VideoPlayer({
   const loadedUrlRef = useRef<string | null>(null);
   const syncSignalRef = useRef<SyncSignal | null>(null);
   const userInteractedRef = useRef(false);
+  const qualityMenuRef = useRef<HTMLDivElement | null>(null);
+  const qualityButtonRef = useRef<HTMLButtonElement | null>(null);
 
   const [muted, setMuted] = useState(true);
   const [volume, setVolume] = useState(0.85);
@@ -53,21 +63,54 @@ export function VideoPlayer({
   const [showUnmutePrompt, setShowUnmutePrompt] = useState(mode === 'viewer');
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isBuffering, setIsBuffering] = useState(false);
-  const [controlsVisible, setControlsVisible] = useState(true);
   const [qualityMenuOpen, setQualityMenuOpen] = useState(false);
   const [qualities, setQualities] = useState<QualityOption[]>([]);
   const [selectedLevel, setSelectedLevel] = useState<number>(-1);
   const [activeAutoHeight, setActiveAutoHeight] = useState<number | null>(null);
   const [nativeHlsMode, setNativeHlsMode] = useState(false);
   const [justResynced, setJustResynced] = useState(false);
+  const [playbackError, setPlaybackError] = useState<string | null>(null);
+  const [retryNonce, setRetryNonce] = useState(0);
 
-  const hideControlsTimerRef = useRef<number | null>(null);
+  const mutedRef = useRef(muted);
+  const playbackErrorRef = useRef(playbackError);
+  const resyncTimerRef = useRef<number | null>(null);
+  const retryTimerRef = useRef<number | null>(null);
+  const retryCountRef = useRef(0);
 
   syncSignalRef.current = syncSignal;
+  playbackErrorRef.current = playbackError;
+
   const payload = syncSignal?.payload ?? null;
   const status = payload?.status ?? 'offline';
   const activeVideo = payload?.video ?? null;
   const hlsUrl = activeVideo?.hlsUrl ?? null;
+  const activeMediaUrl = hlsUrl && !(mode === 'viewer' && status === 'offline') ? hlsUrl : null;
+
+  const clearResyncTimer = useCallback(() => {
+    if (resyncTimerRef.current !== null) {
+      window.clearTimeout(resyncTimerRef.current);
+      resyncTimerRef.current = null;
+    }
+  }, []);
+
+  const clearRetryTimer = useCallback(() => {
+    if (retryTimerRef.current !== null) {
+      window.clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    mutedRef.current = muted;
+  }, [muted]);
+
+  useEffect(() => {
+    return () => {
+      clearResyncTimer();
+      clearRetryTimer();
+    };
+  }, [clearResyncTimer, clearRetryTimer]);
 
   const computeExpectedPosition = useCallback((sig: SyncSignal | null): number => {
     if (!sig) return 0;
@@ -81,9 +124,13 @@ export function VideoPlayer({
   }, []);
 
   const flashResynced = useCallback(() => {
+    clearResyncTimer();
     setJustResynced(true);
-    window.setTimeout(() => setJustResynced(false), 1600);
-  }, []);
+    resyncTimerRef.current = window.setTimeout(() => {
+      resyncTimerRef.current = null;
+      setJustResynced(false);
+    }, 1600);
+  }, [clearResyncTimer]);
 
   const tryStartPlayback = useCallback(async (preferUnmuted = false) => {
     const video = videoRef.current;
@@ -91,6 +138,7 @@ export function VideoPlayer({
 
     if (preferUnmuted) {
       video.muted = false;
+      mutedRef.current = false;
       setMuted(false);
     }
 
@@ -100,9 +148,15 @@ export function VideoPlayer({
       if (!video.muted) {
         setShowUnmutePrompt(false);
       }
-    } catch {
-      // Browser blocked unmuted autoplay -> fall back to muted autoplay
+    } catch (err) {
+      if (!isNotAllowedError(err)) return;
+      if (video.muted) {
+        setNeedsInteraction(true);
+        return;
+      }
+      // Browser blocked unmuted autoplay -> fall back to muted autoplay once
       video.muted = true;
+      mutedRef.current = true;
       setMuted(true);
       try {
         await video.play();
@@ -110,9 +164,10 @@ export function VideoPlayer({
         if (mode === 'viewer') {
           setShowUnmutePrompt(true);
         }
-      } catch {
-        // Strict browser blocked even muted autoplay -> require explicit user click
-        setNeedsInteraction(true);
+      } catch (mutedErr) {
+        if (isNotAllowedError(mutedErr)) {
+          setNeedsInteraction(true);
+        }
       }
     }
   }, [mode]);
@@ -152,20 +207,22 @@ export function VideoPlayer({
         }
       }
 
-      if (video.paused) {
-        void tryStartPlayback(userInteractedRef.current && !muted);
+      if (video.paused && !playbackErrorRef.current) {
+        void tryStartPlayback(userInteractedRef.current && !mutedRef.current);
       }
     },
-    [computeExpectedPosition, flashResynced, muted, tryStartPlayback]
+    [computeExpectedPosition, flashResynced, tryStartPlayback]
   );
 
-  // Initialize / switch HLS media source when active HLS URL changes
+  // Initialize / switch HLS media source only when effective media URL changes (or manual retry).
+  // Pausing/resuming or toggling mute never tears down hls.js or destroys MSE buffers.
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
 
-    // Tear down if offline (for viewer) or no HLS URL
-    if (!hlsUrl || (mode === 'viewer' && status === 'offline')) {
+    if (!activeMediaUrl) {
+      clearRetryTimer();
+      retryCountRef.current = 0;
       if (hlsRef.current) {
         hlsRef.current.destroy();
         hlsRef.current = null;
@@ -177,19 +234,24 @@ export function VideoPlayer({
       setSelectedLevel(-1);
       setActiveAutoHeight(null);
       setIsBuffering(false);
+      setPlaybackError(null);
       return;
     }
 
-    if (loadedUrlRef.current === hlsUrl) {
+    if (loadedUrlRef.current === activeMediaUrl) {
       return;
     }
+
+    clearRetryTimer();
+    retryCountRef.current = 0;
+    setPlaybackError(null);
 
     if (hlsRef.current) {
       hlsRef.current.destroy();
       hlsRef.current = null;
     }
 
-    loadedUrlRef.current = hlsUrl;
+    loadedUrlRef.current = activeMediaUrl;
     setSelectedLevel(-1);
     setActiveAutoHeight(null);
     setIsBuffering(true);
@@ -199,11 +261,11 @@ export function VideoPlayer({
       const latest = syncSignalRef.current;
       if (latest) {
         const target = computeExpectedPosition(latest);
-        if (Number.isFinite(target) && target > 0) {
+        if (Number.isFinite(target) && target > 0 && Math.abs(video.currentTime - target) > 0.5) {
           video.currentTime = target;
         }
         if (latest.payload.status === 'live') {
-          void tryStartPlayback(userInteractedRef.current && !muted);
+          void tryStartPlayback(userInteractedRef.current && !mutedRef.current);
         } else {
           video.pause();
         }
@@ -222,7 +284,24 @@ export function VideoPlayer({
 
       hlsRef.current = hls;
 
+      const failStream = (message: string) => {
+        if (hlsRef.current !== hls) return;
+        clearRetryTimer();
+        hls.destroy();
+        if (hlsRef.current === hls) {
+          hlsRef.current = null;
+        }
+        if (loadedUrlRef.current === activeMediaUrl) {
+          loadedUrlRef.current = null;
+        }
+        setIsBuffering(false);
+        setPlaybackError(message);
+      };
+
       hls.on(Hls.Events.MANIFEST_PARSED, (_event, data) => {
+        if (hlsRef.current !== hls) return;
+        retryCountRef.current = 0;
+        setPlaybackError(null);
         const mapped: QualityOption[] = data.levels
           .map((lvl, idx) => ({
             index: idx,
@@ -233,7 +312,23 @@ export function VideoPlayer({
         setQualities(mapped);
       });
 
+      hls.on(Hls.Events.FRAG_BUFFERED, (_event, data) => {
+        if (hlsRef.current !== hls) return;
+        if (data.frag?.gap) return;
+        const es = data.part
+          ? data.part.elementaryStreams
+          : data.frag?.hasStreams
+            ? data.frag.elementaryStreams
+            : null;
+        if (!es || (!es.audiovideo && !es.video && !es.audio)) return;
+        retryCountRef.current = 0;
+        if (playbackErrorRef.current) {
+          setPlaybackError(null);
+        }
+      });
+
       hls.on(Hls.Events.LEVEL_SWITCHED, (_event, data) => {
+        if (hlsRef.current !== hls) return;
         const lvl = hls.levels[data.level];
         if (lvl?.height) {
           setActiveAutoHeight(lvl.height);
@@ -241,25 +336,65 @@ export function VideoPlayer({
       });
 
       hls.on(Hls.Events.ERROR, (_event, data) => {
+        if (hlsRef.current !== hls) return;
         if (!data.fatal) return;
-        if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-          hls.startLoad();
-        } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-          hls.recoverMediaError();
+        const isRecoverable =
+          data.type === Hls.ErrorTypes.NETWORK_ERROR || data.type === Hls.ErrorTypes.MEDIA_ERROR;
+
+        if (!isRecoverable) {
+          failStream('Playback encountered an unrecoverable error.');
+          return;
         }
+
+        if (retryTimerRef.current !== null) {
+          return;
+        }
+
+        if (retryCountRef.current >= MAX_HLS_RETRIES) {
+          failStream(
+            data.type === Hls.ErrorTypes.NETWORK_ERROR
+              ? 'Stream failed to load after multiple attempts.'
+              : 'Playback encountered a fatal media error.'
+          );
+          return;
+        }
+
+        retryCountRef.current += 1;
+        const delayMs = 1000 * 2 ** (retryCountRef.current - 1);
+        const errorType = data.type;
+        const needsManifestReload =
+          data.details === Hls.ErrorDetails.MANIFEST_LOAD_ERROR ||
+          data.details === Hls.ErrorDetails.MANIFEST_LOAD_TIMEOUT ||
+          data.details === Hls.ErrorDetails.MANIFEST_PARSING_ERROR ||
+          hls.levels.length === 0;
+
+        retryTimerRef.current = window.setTimeout(() => {
+          retryTimerRef.current = null;
+          if (hlsRef.current !== hls) return;
+          if (errorType === Hls.ErrorTypes.NETWORK_ERROR) {
+            if (needsManifestReload) {
+              hls.loadSource(activeMediaUrl);
+            } else {
+              hls.startLoad();
+            }
+          } else {
+            hls.recoverMediaError();
+          }
+        }, delayMs);
       });
 
-      hls.loadSource(hlsUrl);
+      hls.loadSource(activeMediaUrl);
       hls.attachMedia(video);
       video.addEventListener('loadedmetadata', onLoadedMetadata, { once: true });
 
       return () => {
+        clearRetryTimer();
         video.removeEventListener('loadedmetadata', onLoadedMetadata);
         hls.destroy();
         if (hlsRef.current === hls) {
           hlsRef.current = null;
         }
-        if (loadedUrlRef.current === hlsUrl) {
+        if (loadedUrlRef.current === activeMediaUrl) {
           loadedUrlRef.current = null;
         }
       };
@@ -269,14 +404,32 @@ export function VideoPlayer({
     if (video.canPlayType('application/vnd.apple.mpegurl')) {
       setNativeHlsMode(true);
       setQualities([]);
-      video.src = hlsUrl;
+
+      const onNativeError = () => {
+        setIsBuffering(false);
+        setPlaybackError('Stream failed to load.');
+      };
+
+      video.src = activeMediaUrl;
       video.addEventListener('loadedmetadata', onLoadedMetadata, { once: true });
+      video.addEventListener('error', onNativeError);
 
       return () => {
+        clearRetryTimer();
         video.removeEventListener('loadedmetadata', onLoadedMetadata);
+        video.removeEventListener('error', onNativeError);
+        video.removeAttribute('src');
+        video.load();
+        if (loadedUrlRef.current === activeMediaUrl) {
+          loadedUrlRef.current = null;
+        }
       };
     }
-  }, [hlsUrl, mode, status, computeExpectedPosition, muted, tryStartPlayback]);
+
+    loadedUrlRef.current = null;
+    setIsBuffering(false);
+    setPlaybackError('HLS playback is not supported in this browser.');
+  }, [activeMediaUrl, mode, retryNonce, clearRetryTimer, computeExpectedPosition, tryStartPlayback]);
 
   // Apply sync whenever server state or heartbeat updates
   useEffect(() => {
@@ -296,13 +449,16 @@ export function VideoPlayer({
     video.muted = muted;
   }, [volume, muted]);
 
-  // Track video buffering events & prevent unauthorized viewer pause
+  // Track buffering events and resync playback when a hidden tab regains visibility
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
 
     const onWaiting = () => setIsBuffering(true);
-    const onPlaying = () => setIsBuffering(false);
+    const onPlaying = () => {
+      setIsBuffering(false);
+      retryCountRef.current = 0;
+    };
     const onCanPlay = () => setIsBuffering(false);
 
     // If viewer tab regains visibility while live, immediately resync to live edge
@@ -334,17 +490,41 @@ export function VideoPlayer({
     return () => document.removeEventListener('fullscreenchange', onFsChange);
   }, []);
 
-  const revealControls = useCallback(() => {
-    setControlsVisible(true);
-    if (hideControlsTimerRef.current) {
-      window.clearTimeout(hideControlsTimerRef.current);
-    }
-    hideControlsTimerRef.current = window.setTimeout(() => {
-      if (!qualityMenuOpen) {
-        setControlsVisible(false);
+  // Close quality menu on outside click or Escape key
+  useEffect(() => {
+    if (!qualityMenuOpen) return;
+
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (target && !qualityMenuRef.current?.contains(target)) {
+        setQualityMenuOpen(false);
       }
-    }, 3200);
+    };
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setQualityMenuOpen(false);
+        qualityButtonRef.current?.focus();
+      }
+    };
+
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
   }, [qualityMenuOpen]);
+
+  const handleRetryPlayback = useCallback(() => {
+    clearRetryTimer();
+    retryCountRef.current = 0;
+    loadedUrlRef.current = null;
+    setNeedsInteraction(false);
+    setPlaybackError(null);
+    setRetryNonce((n) => n + 1);
+  }, [clearRetryTimer]);
 
   const handleJoinOrUnmute = useCallback(() => {
     userInteractedRef.current = true;
@@ -352,6 +532,7 @@ export function VideoPlayer({
     if (video) {
       video.muted = false;
       video.volume = volume > 0 ? volume : 0.85;
+      mutedRef.current = false;
       setMuted(false);
       if (volume === 0) setVolume(0.85);
       setShowUnmutePrompt(false);
@@ -365,24 +546,27 @@ export function VideoPlayer({
 
   const toggleMute = useCallback(() => {
     userInteractedRef.current = true;
-    const nextMuted = !muted;
+    const nextMuted = !mutedRef.current;
+    mutedRef.current = nextMuted;
     setMuted(nextMuted);
     if (!nextMuted) {
       setShowUnmutePrompt(false);
       if (volume === 0) setVolume(0.75);
     }
-  }, [muted, volume]);
+  }, [volume]);
 
   const handleVolumeChange = useCallback((next: number) => {
     userInteractedRef.current = true;
     setVolume(next);
     if (next === 0) {
+      mutedRef.current = true;
       setMuted(true);
-    } else if (muted) {
+    } else if (mutedRef.current) {
+      mutedRef.current = false;
       setMuted(false);
       setShowUnmutePrompt(false);
     }
-  }, [muted]);
+  }, []);
 
   const handleSelectQuality = useCallback((levelIndex: number) => {
     setSelectedLevel(levelIndex);
@@ -426,292 +610,292 @@ export function VideoPlayer({
   }, [nativeHlsMode, selectedLevel, activeAutoHeight, qualities]);
 
   const isOffline = status === 'offline';
+  const posterUrl =
+    mode === 'admin-preview' || status === 'paused' ? (activeVideo?.thumbnailUrl ?? undefined) : undefined;
 
   return (
     <div
       ref={containerRef}
-      onMouseMove={revealControls}
-      onMouseLeave={() => {
-        if (!qualityMenuOpen) setControlsVisible(false);
-      }}
-      className="group relative aspect-video w-full overflow-hidden rounded-xl border border-white/10 bg-[#07090d] shadow-2xl select-none"
+      className={`flex w-full flex-col overflow-hidden bg-surface-video select-none ${
+        isFullscreen ? 'h-screen rounded-none border-0' : 'rounded-lg border border-line'
+      }`}
     >
-      {/* Video Element */}
-      <video
-        ref={videoRef}
-        playsInline
-        muted={muted}
-        poster={activeVideo?.thumbnailUrl ?? undefined}
-        controls={false}
-        disablePictureInPicture={mode === 'viewer'}
-        onContextMenu={(e) => {
-          if (mode === 'viewer') e.preventDefault();
-        }}
-        className={`h-full w-full bg-black object-contain transition-opacity duration-300 ${
-          isOffline && mode === 'viewer' ? 'opacity-0' : 'opacity-100'
+      {/* 16:9 Video Frame */}
+      <div
+        className={`relative w-full bg-surface-video ${
+          isFullscreen ? 'min-h-0 flex-1' : 'aspect-video'
         }`}
-      />
-
-      {/* Offline State (Public Viewer) */}
-      {isOffline && mode === 'viewer' && (
-        <div className="absolute inset-0 flex flex-col items-center justify-center bg-gradient-to-b from-[#101420] to-[#080a0f] px-6 text-center">
-          <div className="mb-4 flex h-16 w-16 items-center justify-center rounded-2xl border border-white/10 bg-white/[0.04] shadow-inner">
-            <Radio className="h-8 w-8 text-zinc-500" />
-          </div>
-          <span className="mb-2 inline-flex items-center gap-2 rounded-full border border-zinc-700/80 bg-zinc-900/80 px-3 py-1 text-xs font-semibold tracking-wider text-zinc-400 uppercase">
-            <span className="h-2 w-2 rounded-full bg-zinc-500" />
-            Offline
-          </span>
-          <h2 className="mt-1 text-xl font-semibold text-zinc-100 sm:text-2xl">
-            Stream is currently offline
-          </h2>
-          <p className="mt-2 max-w-md text-sm text-zinc-400">
-            Waiting for the broadcast to begin. Playback will start automatically as soon as the
-            stream goes live.
-          </p>
-        </div>
-      )}
-
-      {/* Offline Preview State (Admin Broadcast Deck) */}
-      {isOffline && mode === 'admin-preview' && (
-        <div className="absolute inset-0 flex flex-col items-center justify-center bg-black/70 px-6 text-center backdrop-blur-[2px]">
-          {activeVideo ? (
-            <>
-              <span className="mb-2 inline-flex items-center gap-2 rounded-full border border-violet-500/40 bg-violet-500/15 px-3 py-1 text-xs font-medium text-violet-200">
-                Loaded &amp; Ready (Offline)
-              </span>
-              <p className="text-base font-medium text-white">{activeVideo.title}</p>
-              <p className="mt-1 text-xs text-zinc-400">
-                Click &ldquo;Go Live&rdquo; below to start broadcasting to viewers.
-              </p>
-            </>
-          ) : (
-            <>
-              <Radio className="mb-3 h-8 w-8 text-zinc-500" />
-              <p className="text-sm font-medium text-zinc-300">No video loaded in Broadcast Deck</p>
-              <p className="mt-1 text-xs text-zinc-500">
-                Select any ready video from your library below.
-              </p>
-            </>
-          )}
-        </div>
-      )}
-
-      {/* Paused Overlay */}
-      {status === 'paused' && (
-        <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/50 backdrop-blur-[1px]">
-          <div className="flex items-center gap-3 rounded-xl border border-amber-500/30 bg-[#12161f]/90 px-5 py-3 shadow-xl">
-            <Pause className="h-5 w-5 text-amber-400" />
-            <div className="text-left">
-              <p className="text-sm font-semibold text-zinc-100">Stream Paused</p>
-              <p className="text-xs text-zinc-400">Standing by — playback will resume shortly</p>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Buffering Spinner */}
-      {status === 'live' && isBuffering && !needsInteraction && (
-        <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-          <div className="h-10 w-10 animate-spin rounded-full border-2 border-white/20 border-t-violet-400" />
-        </div>
-      )}
-
-      {/* Autoplay Blocked Overlay (requires click to start) */}
-      {status === 'live' && needsInteraction && (
-        <div className="absolute inset-0 z-20 flex items-center justify-center bg-black/65 backdrop-blur-xs">
-          <button
-            type="button"
-            onClick={handleJoinOrUnmute}
-            className="flex cursor-pointer items-center gap-3 rounded-full bg-violet-600 px-6 py-3.5 text-sm font-semibold text-white shadow-xl shadow-violet-950/60 transition hover:scale-105 hover:bg-violet-500 active:scale-95"
-          >
-            <Radio className="h-5 w-5 animate-pulse" />
-            Click to Join Live Broadcast
-          </button>
-        </div>
-      )}
-
-      {/* Muted Autoplay Banner (Viewer Mode) */}
-      {status === 'live' && mode === 'viewer' && !needsInteraction && muted && showUnmutePrompt && (
-        <div className="absolute top-4 right-4 z-20">
-          <button
-            type="button"
-            onClick={handleJoinOrUnmute}
-            className="flex cursor-pointer items-center gap-2 rounded-full border border-violet-400/40 bg-[#12161f]/90 px-4 py-2 text-xs font-semibold text-white shadow-lg backdrop-blur-md transition hover:bg-violet-600"
-          >
-            <VolumeX className="h-4 w-4 text-violet-300" />
-            Click to Unmute / Join Live
-          </button>
-        </div>
-      )}
-
-      {/* Top-Left Live / Paused Status Pill (visible when controls hidden on viewer) */}
-      {!isOffline && (
-        <div
-          className={`pointer-events-none absolute top-4 left-4 z-10 flex items-center gap-2 transition-opacity duration-200 ${
-            controlsVisible ? 'opacity-0' : 'opacity-95'
+      >
+        <video
+          ref={videoRef}
+          playsInline
+          muted={muted}
+          poster={posterUrl}
+          controls={false}
+          disablePictureInPicture={mode === 'viewer'}
+          onContextMenu={(e) => {
+            if (mode === 'viewer') e.preventDefault();
+          }}
+          className={`h-full w-full bg-surface-video object-contain transition-opacity duration-200 ${
+            isOffline && mode === 'viewer' ? 'opacity-0' : 'opacity-100'
           }`}
-        >
-          {status === 'live' ? (
-            <span className="inline-flex items-center gap-1.5 rounded-md bg-red-600/90 px-2.5 py-1 text-[11px] font-bold tracking-wider text-white uppercase shadow">
-              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-white" />
-              LIVE
+        />
+
+        {/* Offline State (Public Viewer) */}
+        {isOffline && mode === 'viewer' && (
+          <div className="absolute inset-0 flex flex-col items-center justify-center bg-surface px-6 text-center">
+            <Radio className="mb-3 h-6 w-6 text-fg-muted" aria-hidden="true" />
+            <span className="mb-2 inline-flex items-center rounded bg-surface-raised px-2 py-0.5 text-[11px] font-semibold tracking-wider text-fg-secondary uppercase">
+              Offline
             </span>
-          ) : (
-            <span className="inline-flex items-center gap-1.5 rounded-md bg-amber-500/90 px-2.5 py-1 text-[11px] font-bold tracking-wider text-zinc-950 uppercase shadow">
-              PAUSED
-            </span>
-          )}
-        </div>
-      )}
+            <h2 className="mt-1 text-lg font-semibold text-fg sm:text-xl">
+              Stream is currently offline
+            </h2>
+            <p className="mt-1.5 max-w-md text-sm text-fg-secondary">
+              Waiting for the broadcast to begin. Playback starts automatically when live.
+            </p>
+          </div>
+        )}
 
-      {/* Custom Owncast-style Bottom Control Bar */}
-      {!isOffline && (
-        <div
-          className={`absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-black/90 via-black/60 to-transparent px-3 pt-10 pb-3 transition-opacity duration-200 sm:px-4 ${
-            controlsVisible || qualityMenuOpen ? 'opacity-100' : 'opacity-0'
-          }`}
-        >
-          <div className="flex items-center justify-between gap-2">
-            {/* Left controls: Status badge, viewer count, volume */}
-            <div className="flex items-center gap-2.5 sm:gap-3">
-              {status === 'live' ? (
-                <span className="inline-flex items-center gap-1.5 rounded-md bg-red-600 px-2.5 py-1 text-[11px] font-bold tracking-wider text-white uppercase">
-                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-white" />
-                  LIVE
+        {/* Offline Preview State (Admin Broadcast Deck) */}
+        {isOffline && mode === 'admin-preview' && (
+          <div className="absolute inset-0 flex flex-col items-center justify-center bg-black/80 px-6 text-center">
+            {activeVideo ? (
+              <>
+                <span className="mb-2 inline-flex items-center rounded border border-line bg-surface-raised px-2.5 py-0.5 text-[11px] font-semibold tracking-wider text-fg uppercase">
+                  Ready (Offline)
                 </span>
-              ) : (
-                <span className="inline-flex items-center gap-1.5 rounded-md bg-amber-500 px-2.5 py-1 text-[11px] font-bold tracking-wider text-zinc-950 uppercase">
-                  PAUSED
-                </span>
-              )}
+                <p className="text-base font-medium text-fg">{activeVideo.title}</p>
+                <p className="mt-1 text-xs text-fg-secondary">
+                  Click Go Live below to start broadcasting.
+                </p>
+              </>
+            ) : (
+              <>
+                <Radio className="mb-3 h-6 w-6 text-fg-muted" aria-hidden="true" />
+                <p className="text-sm font-medium text-fg">No video loaded</p>
+                <p className="mt-1 text-xs text-fg-muted">
+                  Select a ready video from the library below.
+                </p>
+              </>
+            )}
+          </div>
+        )}
 
-              <span
-                title="Live viewers"
-                className="inline-flex items-center gap-1.5 rounded-md bg-white/10 px-2.5 py-1 text-xs font-medium text-zinc-200 backdrop-blur-xs"
-              >
-                <Users className="h-3.5 w-3.5 text-zinc-300" />
-                {viewerCount}
-              </span>
-
-              {/* Volume Controls */}
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={toggleMute}
-                  aria-label={muted ? 'Unmute' : 'Mute'}
-                  className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg text-zinc-200 transition hover:bg-white/10 hover:text-white"
-                >
-                  {muted || volume === 0 ? (
-                    <VolumeX className="h-4 w-4" />
-                  ) : (
-                    <Volume2 className="h-4 w-4" />
-                  )}
-                </button>
-                <input
-                  type="range"
-                  min={0}
-                  max={1}
-                  step={0.02}
-                  value={muted ? 0 : volume}
-                  onChange={(e) => handleVolumeChange(Number.parseFloat(e.target.value))}
-                  aria-label="Volume"
-                  className="ds-slider hidden w-20 sm:block"
-                />
+        {/* Paused Overlay */}
+        {status === 'paused' && (
+          <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/75">
+            <div className="flex items-center gap-3 rounded-md border border-line bg-surface px-4 py-3">
+              <Pause className="h-4 w-4 text-warn-fg" aria-hidden="true" />
+              <div className="text-left">
+                <p className="text-sm font-semibold text-fg">Stream paused</p>
+                <p className="text-xs text-fg-secondary">Playback will resume shortly</p>
               </div>
             </div>
+          </div>
+        )}
 
-            {/* Right controls: Resync, Quality selector, Fullscreen */}
-            <div className="flex items-center gap-1.5 sm:gap-2">
-              {status === 'live' && (
-                <button
-                  type="button"
-                  onClick={handleResync}
-                  title="Resync to live broadcast timestamp"
-                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-white/10 px-2.5 py-1.5 text-xs font-medium text-zinc-100 transition hover:bg-white/20"
-                >
-                  {justResynced ? (
-                    <>
-                      <Check className="h-3.5 w-3.5 text-emerald-400" />
-                      <span className="hidden text-emerald-300 sm:inline">Synced</span>
-                    </>
-                  ) : (
-                    <>
-                      <RefreshCw className="h-3.5 w-3.5" />
-                      <span className="hidden sm:inline">Resync</span>
-                    </>
-                  )}
-                </button>
-              )}
-
-              {/* Quality Selector */}
-              <div className="relative">
-                <button
-                  type="button"
-                  onClick={() => setQualityMenuOpen((open) => !open)}
-                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-white/10 px-2.5 py-1.5 text-xs font-medium text-zinc-100 transition hover:bg-white/20"
-                >
-                  <Settings className="h-3.5 w-3.5" />
-                  <span>{currentQualityLabel}</span>
-                </button>
-
-                {qualityMenuOpen && (
-                  <div className="absolute right-0 bottom-11 z-30 w-44 overflow-hidden rounded-xl border border-white/15 bg-[#12161f]/95 py-1.5 shadow-2xl backdrop-blur-md">
-                    <div className="px-3 py-1 text-[11px] font-semibold tracking-wider text-zinc-400 uppercase">
-                      Quality
-                    </div>
-                    {nativeHlsMode ? (
-                      <div className="px-3 py-2 text-xs text-zinc-300">
-                        Auto (Adaptive Safari HLS)
-                      </div>
-                    ) : (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() => handleSelectQuality(-1)}
-                          className="flex w-full cursor-pointer items-center justify-between px-3 py-1.5 text-left text-xs text-zinc-200 transition hover:bg-white/10"
-                        >
-                          <span>
-                            Auto{activeAutoHeight && selectedLevel === -1 ? ` (${activeAutoHeight}p)` : ''}
-                          </span>
-                          {selectedLevel === -1 && <Check className="h-3.5 w-3.5 text-violet-400" />}
-                        </button>
-                        {qualities.map((q) => (
-                          <button
-                            key={q.index}
-                            type="button"
-                            onClick={() => handleSelectQuality(q.index)}
-                            className="flex w-full cursor-pointer items-center justify-between px-3 py-1.5 text-left text-xs text-zinc-200 transition hover:bg-white/10"
-                          >
-                            <span>{q.label}</span>
-                            {selectedLevel === q.index && (
-                              <Check className="h-3.5 w-3.5 text-violet-400" />
-                            )}
-                          </button>
-                        ))}
-                      </>
-                    )}
-                  </div>
-                )}
-              </div>
-
-              {/* Fullscreen Toggle */}
+        {/* Playback Error Overlay */}
+        {playbackError && !(isOffline && mode === 'viewer') && (
+          <div
+            role="alert"
+            className="absolute inset-0 z-20 flex items-center justify-center bg-black/85 px-6 text-center"
+          >
+            <div className="max-w-sm rounded-md border border-line bg-surface px-5 py-4">
+              <p className="text-sm font-semibold text-fg">Playback error</p>
+              <p className="mt-1 text-xs text-fg-secondary">{playbackError}</p>
               <button
                 type="button"
-                onClick={() => void toggleFullscreen()}
-                aria-label={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
-                className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg text-zinc-200 transition hover:bg-white/10 hover:text-white"
+                onClick={handleRetryPlayback}
+                className="mt-3 inline-flex cursor-pointer items-center gap-1.5 rounded-md bg-accent px-3.5 py-1.5 text-xs font-semibold text-accent-fg transition-colors hover:bg-accent-hover"
               >
-                {isFullscreen ? (
-                  <Minimize className="h-4 w-4" />
-                ) : (
-                  <Maximize className="h-4 w-4" />
-                )}
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                Retry
               </button>
             </div>
+          </div>
+        )}
+
+        {/* Buffering Spinner */}
+        {status === 'live' && isBuffering && !needsInteraction && !playbackError && (
+          <div
+            role="status"
+            aria-label="Buffering"
+            className="pointer-events-none absolute inset-0 flex items-center justify-center"
+          >
+            <div className="h-8 w-8 animate-spin rounded-full border-2 border-line border-t-fg" />
+          </div>
+        )}
+
+        {/* Autoplay Blocked Overlay */}
+        {status === 'live' && needsInteraction && !playbackError && (
+          <div className="absolute inset-0 z-20 flex items-center justify-center bg-black/80">
+            <button
+              type="button"
+              onClick={handleJoinOrUnmute}
+              className="flex cursor-pointer items-center gap-2 rounded-md bg-accent px-5 py-2.5 text-sm font-semibold text-accent-fg transition-colors hover:bg-accent-hover"
+            >
+              <Radio className="h-4 w-4" aria-hidden="true" />
+              Join broadcast
+            </button>
+          </div>
+        )}
+
+        {/* Muted Autoplay Prompt (Viewer Mode) */}
+        {status === 'live' && mode === 'viewer' && !needsInteraction && muted && showUnmutePrompt && !playbackError && (
+          <div className="absolute top-3 right-3 z-20">
+            <button
+              type="button"
+              onClick={handleJoinOrUnmute}
+              className="flex cursor-pointer items-center gap-2 rounded-md border border-line bg-surface px-3.5 py-2 text-xs font-semibold text-fg transition-colors hover:bg-surface-raised"
+            >
+              <VolumeX className="h-3.5 w-3.5 text-fg-secondary" aria-hidden="true" />
+              Unmute
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* Solid Docked Control Bar (Zero Gradient, Zero Blur) */}
+      {!isOffline && (
+        <div className="flex items-center justify-between gap-2 border-t border-line bg-surface px-3 py-2 sm:px-4">
+          <div className="flex items-center gap-2.5 sm:gap-3">
+            {status === 'live' ? (
+              <span className="inline-flex items-center rounded bg-live px-2 py-0.5 text-[11px] font-semibold tracking-wider text-fg uppercase">
+                LIVE
+              </span>
+            ) : (
+              <span className="inline-flex items-center rounded bg-warn px-2 py-0.5 text-[11px] font-semibold tracking-wider text-[#0a0a0a] uppercase">
+                PAUSED
+              </span>
+            )}
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={toggleMute}
+                aria-label={muted ? 'Unmute' : 'Mute'}
+                className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-md text-fg-secondary transition-colors hover:bg-surface-raised hover:text-fg"
+              >
+                {muted || volume === 0 ? (
+                  <VolumeX className="h-4 w-4" aria-hidden="true" />
+                ) : (
+                  <Volume2 className="h-4 w-4" aria-hidden="true" />
+                )}
+              </button>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.02}
+                value={muted ? 0 : volume}
+                onChange={(e) => handleVolumeChange(Number.parseFloat(e.target.value))}
+                aria-label="Volume"
+                className="ds-slider hidden w-20 sm:block"
+              />
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5 sm:gap-2">
+            {status === 'live' && (
+              <button
+                type="button"
+                onClick={handleResync}
+                aria-label="Resync to live"
+                title="Resync to live broadcast timestamp"
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-line bg-canvas px-2.5 py-1.5 text-xs font-medium text-fg transition-colors hover:border-line-ui hover:bg-surface-raised"
+              >
+                {justResynced ? (
+                  <>
+                    <Check className="h-3.5 w-3.5 text-ok-fg" aria-hidden="true" />
+                    <span className="hidden text-ok-fg tabular-nums sm:inline">Synced</span>
+                  </>
+                ) : (
+                  <>
+                    <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span className="hidden sm:inline">Resync</span>
+                  </>
+                )}
+              </button>
+            )}
+
+            <div ref={qualityMenuRef} className="relative">
+              <button
+                ref={qualityButtonRef}
+                type="button"
+                aria-label="Playback quality"
+                aria-expanded={qualityMenuOpen}
+                aria-haspopup="menu"
+                onClick={() => setQualityMenuOpen((open) => !open)}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-line bg-canvas px-2.5 py-1.5 text-xs font-medium text-fg tabular-nums transition-colors hover:border-line-ui hover:bg-surface-raised"
+              >
+                <Settings className="h-3.5 w-3.5 text-fg-secondary" aria-hidden="true" />
+                <span>{currentQualityLabel}</span>
+              </button>
+
+              {qualityMenuOpen && (
+                <div
+                  role="menu"
+                  aria-label="Playback quality options"
+                  className="absolute right-0 bottom-10 z-30 w-44 rounded-md border border-line bg-surface py-1"
+                >
+                  <div className="px-3 py-1 text-[11px] font-semibold tracking-wider text-fg-muted uppercase">
+                    Quality
+                  </div>
+                  {nativeHlsMode ? (
+                    <div className="px-3 py-2 text-xs text-fg-secondary">
+                      Auto (Native HLS)
+                    </div>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={selectedLevel === -1}
+                        onClick={() => handleSelectQuality(-1)}
+                        className="flex w-full cursor-pointer items-center justify-between px-3 py-1.5 text-left text-xs text-fg transition-colors hover:bg-surface-raised"
+                      >
+                        <span>
+                          Auto{activeAutoHeight && selectedLevel === -1 ? ` (${activeAutoHeight}p)` : ''}
+                        </span>
+                        {selectedLevel === -1 && <Check className="h-3.5 w-3.5 text-fg" aria-hidden="true" />}
+                      </button>
+                      {qualities.map((q) => (
+                        <button
+                          key={q.index}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={selectedLevel === q.index}
+                          onClick={() => handleSelectQuality(q.index)}
+                          className="flex w-full cursor-pointer items-center justify-between px-3 py-1.5 text-left text-xs text-fg tabular-nums transition-colors hover:bg-surface-raised"
+                        >
+                          <span>{q.label}</span>
+                          {selectedLevel === q.index && (
+                            <Check className="h-3.5 w-3.5 text-fg" aria-hidden="true" />
+                          )}
+                        </button>
+                      ))}
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => void toggleFullscreen()}
+              aria-label={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
+              className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-md text-fg-secondary transition-colors hover:bg-surface-raised hover:text-fg"
+            >
+              {isFullscreen ? (
+                <Minimize className="h-4 w-4" aria-hidden="true" />
+              ) : (
+                <Maximize className="h-4 w-4" aria-hidden="true" />
+              )}
+            </button>
           </div>
         </div>
       )}
     </div>
   );
-}
+});

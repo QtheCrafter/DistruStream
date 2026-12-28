@@ -2,19 +2,28 @@ import { Radio, Settings, Users, Wifi, WifiOff } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { VideoPlayer, type SyncSignal } from '../components/VideoPlayer';
-import { api } from '../lib/api';
+import { getStreamState } from '../lib/publicApi';
 import { createStreamSocket } from '../lib/socket';
+import { isFresherServerTime } from '../lib/streamSync';
 import type { StreamSyncPayload } from '../types';
 
 export function ViewerPage() {
   const [syncSignal, setSyncSignal] = useState<SyncSignal | null>(null);
   const [viewerCount, setViewerCount] = useState(0);
   const [connected, setConnected] = useState(false);
+  const [initialLoading, setInitialLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const socketRef = useRef<ReturnType<typeof createStreamSocket> | null>(null);
   const seqRef = useRef(0);
+  const lastServerTimeRef = useRef<number | null>(null);
+  const activeRef = useRef(true);
 
   const applyPayload = useCallback((payload: StreamSyncPayload, hard: boolean) => {
+    if (!isFresherServerTime(payload.serverTime, lastServerTimeRef.current)) {
+      return;
+    }
+    lastServerTimeRef.current = payload.serverTime;
     seqRef.current += 1;
     setSyncSignal({
       payload,
@@ -23,18 +32,29 @@ export function ViewerPage() {
       seq: seqRef.current,
     });
     setViewerCount(payload.viewerCount);
+    setInitialLoading(false);
+    setLoadError(null);
   }, []);
 
+  const fetchStreamState = useCallback(async () => {
+    try {
+      const state = await getStreamState();
+      if (activeRef.current) {
+        applyPayload(state, true);
+      }
+    } catch (err) {
+      if (activeRef.current && lastServerTimeRef.current === null) {
+        setLoadError(err instanceof Error ? err.message : 'Unable to load stream status.');
+        setInitialLoading(false);
+      }
+    }
+  }, [applyPayload]);
+
   useEffect(() => {
-    let active = true;
+    activeRef.current = true;
 
     // Fetch initial state immediately for fast first paint
-    api
-      .getStreamState()
-      .then((state) => {
-        if (active) applyPayload(state, true);
-      })
-      .catch(() => {});
+    void fetchStreamState();
 
     const socket = createStreamSocket('viewer');
     socketRef.current = socket;
@@ -62,11 +82,12 @@ export function ViewerPage() {
     });
 
     return () => {
-      active = false;
+      activeRef.current = false;
       socket.disconnect();
       socketRef.current = null;
+      lastServerTimeRef.current = null;
     };
-  }, [applyPayload]);
+  }, [applyPayload, fetchStreamState]);
 
   const handleRequestResync = useCallback(() => {
     socketRef.current?.emit('stream:request-sync');
@@ -83,117 +104,125 @@ export function ViewerPage() {
   }, [status, streamTitle]);
 
   return (
-    <div className="flex min-h-screen flex-col bg-[#0b0d12] text-zinc-100">
-      {/* Minimal Owncast-style Header */}
-      <header className="sticky top-0 z-30 border-b border-white/[0.08] bg-[#0b0d12]/85 backdrop-blur-md">
-        <div className="mx-auto flex h-14 max-w-6xl items-center justify-between px-4 sm:px-6">
-          <div className="flex items-center gap-3">
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-violet-600/20 text-violet-400 ring-1 ring-violet-500/30">
-              <Radio className="h-4 w-4" />
-            </div>
-            <span className="text-sm font-semibold tracking-tight text-white">DistruStream</span>
-            {status === 'live' && (
-              <span className="hidden items-center gap-1.5 rounded-full bg-red-600/15 px-2.5 py-0.5 text-[11px] font-bold tracking-wider text-red-400 ring-1 ring-red-500/30 sm:inline-flex">
-                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-red-500" />
-                LIVE
-              </span>
-            )}
+    <div className="flex min-h-screen flex-col bg-canvas text-fg">
+      <header className="sticky top-0 z-30 border-b border-line bg-surface">
+        <div className="mx-auto flex h-14 max-w-6xl items-center justify-between gap-3 px-4 sm:px-6">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <Radio className="h-4 w-4 shrink-0 text-fg" aria-hidden="true" />
+            <span className="truncate text-sm font-semibold tracking-tight text-fg">
+              DistruStream
+            </span>
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-3 sm:gap-4">
             <div
               title={connected ? 'Connected to live sync server' : 'Reconnecting…'}
-              className="hidden items-center gap-1.5 text-xs text-zinc-400 sm:flex"
+              className="hidden items-center gap-1.5 text-xs text-fg-secondary sm:flex"
             >
               {connected ? (
-                <Wifi className="h-3.5 w-3.5 text-emerald-400" />
+                <Wifi className="h-3.5 w-3.5 text-ok-fg" aria-hidden="true" />
               ) : (
-                <WifiOff className="h-3.5 w-3.5 text-amber-400" />
+                <WifiOff className="h-3.5 w-3.5 text-warn-fg" aria-hidden="true" />
               )}
               <span>{connected ? 'Synced' : 'Reconnecting…'}</span>
             </div>
 
-            <div className="flex items-center gap-1.5 rounded-full border border-white/10 bg-[#12161f] px-3 py-1 text-xs font-medium text-zinc-300">
-              <Users className="h-3.5 w-3.5 text-violet-400" />
-              <span>{viewerCount}</span>
-              <span className="hidden text-zinc-500 sm:inline">watching</span>
+            <div className="flex items-center gap-1.5 text-xs font-medium text-fg-secondary tabular-nums">
+              <Users className="h-3.5 w-3.5 text-fg-muted" aria-hidden="true" />
+              <span className="text-fg">{viewerCount}</span>
+              <span className="hidden text-fg-muted sm:inline">watching</span>
             </div>
 
             <Link
               to="/admin"
-              title="Admin Panel"
-              className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.03] px-2.5 py-1.5 text-xs font-medium text-zinc-400 transition hover:border-white/20 hover:bg-white/[0.08] hover:text-zinc-100"
+              aria-label="Admin panel"
+              title="Admin panel"
+              className="inline-flex items-center gap-1.5 rounded-md border border-line bg-transparent px-2.5 py-1.5 text-xs font-medium text-fg-secondary transition-colors hover:border-line-ui hover:bg-surface-raised hover:text-fg"
             >
-              <Settings className="h-3.5 w-3.5" />
+              <Settings className="h-3.5 w-3.5" aria-hidden="true" />
               <span className="hidden sm:inline">Admin</span>
             </Link>
           </div>
         </div>
       </header>
 
-      {/* Main Content */}
       <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-6 sm:px-6 sm:py-8">
-        {/* 16:9 Live Video Player */}
-        <VideoPlayer
-          syncSignal={syncSignal}
-          viewerCount={viewerCount}
-          mode="viewer"
-          onRequestResync={handleRequestResync}
-        />
+        {loadError && (
+          <div
+            role="alert"
+            className="mb-4 flex items-center justify-between gap-3 rounded-md border border-danger-border bg-danger-bg px-4 py-2.5 text-xs text-danger-fg"
+          >
+            <span>{loadError}</span>
+            <button
+              type="button"
+              onClick={() => {
+                setLoadError(null);
+                setInitialLoading(true);
+                void fetchStreamState();
+              }}
+              className="shrink-0 cursor-pointer rounded border border-danger-border px-2.5 py-1 text-xs font-medium text-fg transition-colors hover:bg-live"
+            >
+              Retry
+            </button>
+          </div>
+        )}
 
-        {/* Stream Title & Description Card */}
-        <section className="mt-5 rounded-2xl border border-white/[0.08] bg-[#12161f] p-5 sm:p-6">
-          <div className="flex flex-wrap items-start justify-between gap-4">
-            <div className="min-w-0 flex-1">
-              <div className="mb-2 flex flex-wrap items-center gap-2">
-                {status === 'live' && (
-                  <span className="inline-flex items-center gap-1.5 rounded-md bg-red-600 px-2 py-0.5 text-[11px] font-bold tracking-wider text-white uppercase">
-                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-white" />
-                    LIVE
-                  </span>
-                )}
-                {status === 'paused' && (
-                  <span className="inline-flex items-center rounded-md bg-amber-500/20 px-2 py-0.5 text-[11px] font-bold tracking-wider text-amber-300 uppercase ring-1 ring-amber-500/40">
-                    PAUSED
-                  </span>
-                )}
-                {status === 'offline' && (
-                  <span className="inline-flex items-center rounded-md bg-zinc-800 px-2 py-0.5 text-[11px] font-bold tracking-wider text-zinc-400 uppercase">
-                    OFFLINE
-                  </span>
-                )}
+        {initialLoading ? (
+          <div
+            role="status"
+            className="flex aspect-video w-full items-center justify-center rounded-lg border border-line bg-surface-video text-sm text-fg-secondary"
+          >
+            Loading stream…
+          </div>
+        ) : (
+          <VideoPlayer
+            syncSignal={syncSignal}
+            mode="viewer"
+            onRequestResync={handleRequestResync}
+          />
+        )}
 
-                {payload?.video?.renditions && payload.video.renditions.length > 0 && (
-                  <span className="rounded-md bg-white/[0.05] px-2 py-0.5 font-mono text-[11px] text-zinc-400">
-                    Up to {payload.video.renditions[0]} HLS
-                  </span>
-                )}
-              </div>
+        <section className="mt-5 border-t border-line pt-5">
+          <div className="min-w-0">
+            <div className="mb-2 flex flex-wrap items-center gap-2">
+              {status === 'live' && (
+                <span className="inline-flex items-center rounded bg-live px-2 py-0.5 text-[11px] font-semibold tracking-wider text-fg uppercase">
+                  LIVE
+                </span>
+              )}
+              {status === 'paused' && (
+                <span className="inline-flex items-center rounded bg-warn-bg px-2 py-0.5 text-[11px] font-semibold tracking-wider text-warn-fg uppercase">
+                  PAUSED
+                </span>
+              )}
+              {status === 'offline' && (
+                <span className="inline-flex items-center rounded bg-surface-raised px-2 py-0.5 text-[11px] font-semibold tracking-wider text-fg-secondary uppercase">
+                  OFFLINE
+                </span>
+              )}
 
-              <h1 className="text-xl font-bold tracking-tight text-white sm:text-2xl">
-                {streamTitle}
-              </h1>
+              {payload?.video?.renditions && payload.video.renditions.length > 0 && (
+                <span className="rounded bg-surface-raised px-2 py-0.5 font-mono text-[11px] text-fg-secondary tabular-nums">
+                  Up to {payload.video.renditions[0]} HLS
+                </span>
+              )}
             </div>
 
-            <div className="flex items-center gap-2 rounded-xl border border-white/10 bg-[#0b0d12] px-3.5 py-2 text-xs text-zinc-300">
-              <Users className="h-4 w-4 text-violet-400" />
-              <span className="font-semibold text-white">{viewerCount}</span>
-              <span className="text-zinc-500">{viewerCount === 1 ? 'viewer' : 'viewers'}</span>
-            </div>
+            <h1 className="text-xl font-semibold tracking-tight text-fg sm:text-2xl">
+              {streamTitle}
+            </h1>
           </div>
 
           {streamDescription && (
-            <div className="mt-4 border-t border-white/[0.07] pt-4">
-              <p className="text-sm leading-relaxed whitespace-pre-wrap text-zinc-300">
-                {streamDescription}
-              </p>
-            </div>
+            <p className="mt-3 max-w-3xl text-sm leading-relaxed whitespace-pre-wrap text-fg-secondary">
+              {streamDescription}
+            </p>
           )}
         </section>
       </main>
 
-      <footer className="border-t border-white/[0.06] py-5 text-center text-xs text-zinc-600">
-        Self-hosted live streaming powered by DistruStream
+      <footer className="border-t border-line py-4 text-center text-xs text-fg-muted">
+        DistruStream
       </footer>
     </div>
   );

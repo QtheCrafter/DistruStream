@@ -6,14 +6,41 @@ client/node_modules/
 # Build outputs
 server/dist/
 client/dist/
+*.tsbuildinfo
 
 # Environment files
 .env
 .env.local
 .env.*.local
+.env.*
+!.env.example
 
-# Persistent runtime data
-data/
+# Keys, certificates & backups
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.csr
+id_rsa*
+id_ed25519*
+id_ecdsa*
+*.jks
+.npmrc
+*.bak
+
+# Persistent runtime data & local databases
+/data/
+/uploads/
+/hls/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
 
 # Logs & OS files
 *.log

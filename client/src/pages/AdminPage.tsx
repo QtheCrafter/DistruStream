@@ -8,6 +8,7 @@ import { VideoLibrary } from '../components/VideoLibrary';
 import { useAuth } from '../context/AuthContext';
 import { api } from '../lib/api';
 import { createStreamSocket } from '../lib/socket';
+import { isFresherServerTime } from '../lib/streamSync';
 import type {
   AdminVideoRecord,
   StreamSyncPayload,
@@ -21,7 +22,7 @@ interface SocketAck {
 }
 
 export function AdminPage() {
-  const { user, loading, logout } = useAuth();
+  const { user, loading, logout, clearAuth } = useAuth();
   const navigate = useNavigate();
 
   const [syncSignal, setSyncSignal] = useState<SyncSignal | null>(null);
@@ -30,15 +31,34 @@ export function AdminPage() {
   const [videos, setVideos] = useState<AdminVideoRecord[]>([]);
   const [activeProgress, setActiveProgress] = useState<TranscodeProgressPayload | null>(null);
   const [deleteRawAfterTranscode, setDeleteRawAfterTranscode] = useState(false);
+  const [maxUploadSizeBytes, setMaxUploadSizeBytes] = useState<number | undefined>(undefined);
+  const [videosError, setVideosError] = useState<string | null>(null);
+  const [streamError, setStreamError] = useState<string | null>(null);
+  const [logoutError, setLogoutError] = useState<string | null>(null);
 
   const socketRef = useRef<ReturnType<typeof createStreamSocket> | null>(null);
+  const socketConnectedRef = useRef(false);
+  const hasConnectedOnceRef = useRef(false);
+  const mountedRef = useRef(true);
   const seqRef = useRef(0);
+  const lastServerTimeRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     document.title = 'Admin Dashboard — DistruStream';
   }, []);
 
   const applyStreamPayload = useCallback((payload: StreamSyncPayload, hard: boolean) => {
+    if (!isFresherServerTime(payload.serverTime, lastServerTimeRef.current)) {
+      return;
+    }
+    lastServerTimeRef.current = payload.serverTime;
     seqRef.current += 1;
     setSyncSignal({
       payload,
@@ -47,18 +67,36 @@ export function AdminPage() {
       seq: seqRef.current,
     });
     setViewerCount(payload.viewerCount);
+    setStreamError(null);
   }, []);
 
   const fetchVideos = useCallback(async () => {
     try {
       const data = await api.listVideos();
+      if (!mountedRef.current) return;
       setVideos(data.videos);
       setActiveProgress(data.activeProgress);
       setDeleteRawAfterTranscode(data.deleteRawAfterTranscode);
-    } catch {
-      // Auth redirect handled if session expired
+      setMaxUploadSizeBytes(
+        typeof data.maxUploadSizeBytes === 'number' ? data.maxUploadSizeBytes : undefined
+      );
+      setVideosError(null);
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setVideosError(err instanceof Error ? err.message : 'Failed to load video library.');
     }
   }, []);
+
+  const fetchStreamState = useCallback(async () => {
+    try {
+      const state = await api.getStreamState();
+      if (!mountedRef.current) return;
+      applyStreamPayload(state, true);
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setStreamError(err instanceof Error ? err.message : 'Failed to load stream state.');
+    }
+  }, [applyStreamPayload]);
 
   useEffect(() => {
     if (!user) return;
@@ -70,20 +108,38 @@ export function AdminPage() {
       .then((state) => {
         if (active) applyStreamPayload(state, true);
       })
-      .catch(() => {});
+      .catch((err: unknown) => {
+        if (active) {
+          setStreamError(err instanceof Error ? err.message : 'Failed to load stream state.');
+        }
+      });
 
     const socket = createStreamSocket('admin');
     socketRef.current = socket;
 
     socket.on('connect', () => {
+      socketConnectedRef.current = true;
       setConnected(true);
+      if (hasConnectedOnceRef.current) {
+        void fetchVideos();
+      } else {
+        hasConnectedOnceRef.current = true;
+      }
     });
 
     socket.on('disconnect', () => {
+      socketConnectedRef.current = false;
+      setConnected(false);
+    });
+
+    socket.on('connect_error', () => {
+      socketConnectedRef.current = false;
       setConnected(false);
     });
 
     socket.on('admin:unauthorized', () => {
+      socketConnectedRef.current = false;
+      clearAuth();
       navigate('/admin/login', { replace: true });
     });
 
@@ -124,10 +180,13 @@ export function AdminPage() {
 
     return () => {
       active = false;
+      socketConnectedRef.current = false;
+      hasConnectedOnceRef.current = false;
+      lastServerTimeRef.current = null;
       socket.disconnect();
       socketRef.current = null;
     };
-  }, [user, applyStreamPayload, fetchVideos, navigate]);
+  }, [user, applyStreamPayload, fetchVideos, clearAuth, navigate]);
 
   const emitAdminControl = useCallback(
     async (
@@ -162,15 +221,101 @@ export function AdminPage() {
     [applyStreamPayload]
   );
 
+  const handleGoLive = useCallback(
+    (videoId?: string) => emitAdminControl('admin:go-live', { videoId }, () => api.goLive(videoId)),
+    [emitAdminControl]
+  );
+
+  const handlePause = useCallback(
+    () => emitAdminControl('admin:pause', undefined, () => api.pauseStream()),
+    [emitAdminControl]
+  );
+
+  const handleResume = useCallback(
+    () => emitAdminControl('admin:resume', undefined, () => api.resumeStream()),
+    [emitAdminControl]
+  );
+
+  const handleSeek = useCallback(
+    (position: number) => emitAdminControl('admin:seek', { position }, () => api.seekStream(position)),
+    [emitAdminControl]
+  );
+
+  const handleRestart = useCallback(
+    () => emitAdminControl('admin:restart', undefined, () => api.restartStream()),
+    [emitAdminControl]
+  );
+
+  const handleEndStream = useCallback(
+    () => emitAdminControl('admin:end-stream', undefined, () => api.endStream()),
+    [emitAdminControl]
+  );
+
+  const handleSwitchVideo = useCallback(
+    (videoId: string) =>
+      emitAdminControl('admin:load-video', { videoId }, () => api.loadVideo(videoId)),
+    [emitAdminControl]
+  );
+
+  const handleUpdateSettings = useCallback(
+    (settings: { streamTitle?: string; streamDescription?: string; loopVideo?: boolean }) =>
+      emitAdminControl('admin:update-settings', settings, () => api.updateStreamSettings(settings)),
+    [emitAdminControl]
+  );
+
+  const handleUploadComplete = useCallback(() => {
+    if (!socketConnectedRef.current) {
+      void fetchVideos();
+    }
+  }, [fetchVideos]);
+
+  const handleRetryVideo = useCallback(
+    async (videoId: string) => {
+      await api.retryVideo(videoId);
+      if (!socketConnectedRef.current) {
+        await fetchVideos();
+      }
+    },
+    [fetchVideos]
+  );
+
+  const handleDeleteVideo = useCallback(
+    async (videoId: string) => {
+      await api.deleteVideo(videoId);
+      if (!socketConnectedRef.current) {
+        await fetchVideos();
+      }
+    },
+    [fetchVideos]
+  );
+
+  const handleLogout = useCallback(async () => {
+    setLogoutError(null);
+    try {
+      await logout();
+      navigate('/admin/login', { replace: true });
+    } catch (err) {
+      if (mountedRef.current) {
+        setLogoutError(err instanceof Error ? err.message : 'Sign out failed.');
+      }
+    }
+  }, [logout, navigate]);
+
   const readyVideos = useMemo(
     () => videos.filter((v) => v.status === 'ready'),
     [videos]
   );
 
+  const combinedError = [videosError, streamError].filter(Boolean).join(' · ');
+
   if (loading) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-[#0b0d12]">
-        <div className="h-8 w-8 animate-spin rounded-full border-2 border-white/15 border-t-violet-500" />
+      <div
+        role="status"
+        className="flex min-h-screen items-center justify-center bg-canvas"
+      >
+        <div className="h-6 w-6 animate-spin rounded-full border-2 border-line border-t-fg" />
+        <span className="sr-only">Loading</span>
       </div>
     );
   }
@@ -180,106 +325,137 @@ export function AdminPage() {
   }
 
   return (
-    <div className="min-h-screen bg-[#0b0d12] text-zinc-100">
-      {/* Top Navigation */}
-      <header className="sticky top-0 z-30 border-b border-white/[0.08] bg-[#0b0d12]/90 backdrop-blur-md">
-        <div className="mx-auto flex h-14 max-w-7xl items-center justify-between px-4 sm:px-6">
-          <div className="flex items-center gap-3">
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-violet-600/20 text-violet-400 ring-1 ring-violet-500/30">
-              <Radio className="h-4 w-4" />
-            </div>
-            <span className="text-sm font-semibold tracking-tight text-white">
-              DistruStream <span className="text-zinc-500">/ Admin</span>
+    <div className="min-h-screen bg-canvas text-fg">
+      <header className="sticky top-0 z-30 border-b border-line bg-surface">
+        <div className="mx-auto flex h-14 max-w-7xl items-center justify-between gap-3 px-4 sm:px-6">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <Radio className="h-4 w-4 shrink-0 text-fg" aria-hidden="true" />
+            <span className="truncate text-sm font-semibold tracking-tight text-fg">
+              DistruStream <span className="font-normal text-fg-muted">/ Admin</span>
             </span>
           </div>
 
-          <div className="flex items-center gap-2.5 sm:gap-3">
-            <div className="hidden items-center gap-1.5 text-xs text-zinc-400 md:flex">
+          <div className="flex items-center gap-2 sm:gap-3">
+            <div className="hidden items-center gap-1.5 text-xs text-fg-secondary md:flex">
               {connected ? (
-                <Wifi className="h-3.5 w-3.5 text-emerald-400" />
+                <Wifi className="h-3.5 w-3.5 text-ok-fg" aria-hidden="true" />
               ) : (
-                <WifiOff className="h-3.5 w-3.5 text-amber-400" />
+                <WifiOff className="h-3.5 w-3.5 text-warn-fg" aria-hidden="true" />
               )}
-              <span>{connected ? 'Socket Connected' : 'Reconnecting…'}</span>
+              <span>{connected ? 'Connected' : 'Reconnecting…'}</span>
             </div>
 
             <a
               href="/"
               target="_blank"
-              rel="noreferrer"
-              className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:bg-white/[0.08]"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 rounded-md border border-line bg-transparent px-2.5 py-1.5 text-xs font-medium text-fg transition-colors hover:border-line-ui hover:bg-surface-raised sm:px-3"
             >
-              <span>View Public Stream</span>
-              <ExternalLink className="h-3.5 w-3.5 text-zinc-400" />
+              <span className="sm:hidden">Stream</span>
+              <span className="hidden sm:inline">View Stream</span>
+              <ExternalLink className="h-3.5 w-3.5 text-fg-muted" aria-hidden="true" />
             </a>
 
             <button
               type="button"
-              onClick={async () => {
-                await logout();
-                navigate('/admin/login', { replace: true });
-              }}
-              className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.03] px-3 py-1.5 text-xs font-medium text-zinc-400 transition hover:border-red-500/30 hover:bg-red-500/10 hover:text-red-300"
+              onClick={() => void handleLogout()}
+              aria-label="Sign out"
+              title="Sign out"
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-line bg-transparent px-2.5 py-1.5 text-xs font-medium text-fg-secondary transition-colors hover:border-danger-text hover:bg-danger-bg hover:text-danger-fg sm:px-3"
             >
-              <LogOut className="h-3.5 w-3.5" />
+              <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
               <span className="hidden sm:inline">Sign Out ({user.username})</span>
             </button>
           </div>
         </div>
       </header>
 
-      {/* Main Dashboard Sections */}
       <main className="mx-auto max-w-7xl space-y-6 px-4 py-6 sm:px-6 sm:py-8">
+        {logoutError && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-danger-border bg-danger-bg px-4 py-2.5 text-xs text-danger-fg"
+          >
+            <span>{logoutError}</span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handleLogout()}
+                className="cursor-pointer rounded border border-danger-border px-2.5 py-1 text-xs font-medium text-fg transition-colors hover:bg-live"
+              >
+                Retry
+              </button>
+              <button
+                type="button"
+                onClick={() => setLogoutError(null)}
+                className="cursor-pointer rounded border border-danger-border px-2.5 py-1 text-xs text-danger-fg transition-colors hover:bg-live hover:text-fg"
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        )}
+
+        {combinedError && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-danger-border bg-danger-bg px-4 py-2.5 text-xs text-danger-fg"
+          >
+            <span>{combinedError}</span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  if (videosError) void fetchVideos();
+                  if (streamError) void fetchStreamState();
+                }}
+                className="cursor-pointer rounded border border-danger-border px-2.5 py-1 text-xs font-medium text-fg transition-colors hover:bg-live"
+              >
+                Retry
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setVideosError(null);
+                  setStreamError(null);
+                }}
+                className="cursor-pointer rounded border border-danger-border px-2.5 py-1 text-xs text-danger-fg transition-colors hover:bg-live hover:text-fg"
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        )}
+
         <BroadcastDeck
           syncSignal={syncSignal}
           viewerCount={viewerCount}
           readyVideos={readyVideos}
-          onGoLive={(videoId) =>
-            emitAdminControl('admin:go-live', { videoId }, () => api.goLive(videoId))
-          }
-          onPause={() => emitAdminControl('admin:pause', undefined, () => api.pauseStream())}
-          onResume={() => emitAdminControl('admin:resume', undefined, () => api.resumeStream())}
-          onSeek={(position) =>
-            emitAdminControl('admin:seek', { position }, () => api.seekStream(position))
-          }
-          onRestart={() => emitAdminControl('admin:restart', undefined, () => api.restartStream())}
-          onEndStream={() =>
-            emitAdminControl('admin:end-stream', undefined, () => api.endStream())
-          }
-          onSwitchVideo={(videoId) =>
-            emitAdminControl('admin:load-video', { videoId }, () => api.loadVideo(videoId))
-          }
-          onUpdateSettings={(settings) =>
-            emitAdminControl('admin:update-settings', settings, () =>
-              api.updateStreamSettings(settings)
-            )
-          }
+          onGoLive={handleGoLive}
+          onPause={handlePause}
+          onResume={handleResume}
+          onSeek={handleSeek}
+          onRestart={handleRestart}
+          onEndStream={handleEndStream}
+          onSwitchVideo={handleSwitchVideo}
+          onUpdateSettings={handleUpdateSettings}
         />
 
         <UploadPanel
           videos={videos}
           activeProgress={activeProgress}
           deleteRawAfterTranscode={deleteRawAfterTranscode}
-          onUploadComplete={() => {
-            void fetchVideos();
-          }}
+          maxUploadSizeBytes={maxUploadSizeBytes}
+          onUploadComplete={handleUploadComplete}
         />
 
         <VideoLibrary
           videos={videos}
           activeVideoId={syncSignal?.payload.activeVideoId ?? null}
           streamStatus={syncSignal?.payload.status ?? 'offline'}
-          onLoadVideo={(videoId) =>
-            emitAdminControl('admin:load-video', { videoId }, () => api.loadVideo(videoId))
-          }
-          onRetryVideo={async (videoId) => {
-            await api.retryVideo(videoId);
-            await fetchVideos();
-          }}
-          onDeleteVideo={async (videoId) => {
-            await api.deleteVideo(videoId);
-            await fetchVideos();
-          }}
+          onLoadVideo={handleSwitchVideo}
+          onRetryVideo={handleRetryVideo}
+          onDeleteVideo={handleDeleteVideo}
         />
       </main>
     </div>

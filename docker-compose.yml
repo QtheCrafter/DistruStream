@@ -5,10 +5,22 @@ services:
       dockerfile: Dockerfile
     container_name: distrustream
     restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs:
+      - "/tmp:size=${TMPFS_SIZE:-64m},mode=1777,noexec,nosuid,nodev"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: ${DOCKER_MEM_LIMIT:-2g}
+    cpus: ${DOCKER_CPUS:-2.0}
+    pids_limit: ${DOCKER_PIDS_LIMIT:-256}
     env_file:
       - .env
     environment:
       NODE_ENV: production
+      HOST: 0.0.0.0
       PORT: 3000
       DATA_DIR: /app/data
       DB_DIR: /app/data/db

@@ -6,24 +6,153 @@ on:
       - main
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: production_deployment
   cancel-in-progress: false
 
 jobs:
-  deploy:
+  ci:
+    name: CI Checks
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - name: Deploy over SSH
-        uses: appleboy/ssh-action@v1.0.3
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: |
+            server/package-lock.json
+            client/package-lock.json
+
+      - name: Install server dependencies
+        run: npm --prefix server ci
+
+      - name: Install client dependencies
+        run: npm --prefix client ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build
+        run: npm run build
+
+      - name: Test
+        run: npm test
+
+      - name: Audit server dependencies
+        run: npm --prefix server audit --audit-level=high
+
+      - name: Audit client dependencies
+        run: npm --prefix client audit --audit-level=high
+
+  deploy:
+    name: Deploy to Production VPS
+    needs: ci
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions: {}
+    environment: production
+    env:
+      DEPLOY_PATH: ${{ secrets.VPS_DEPLOY_PATH || '/var/www/live-stream' }}
+    steps:
+      - name: Validate deploy path
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          if [[ "$DEPLOY_PATH" == "/" || "$DEPLOY_PATH" == *"//"* || ! "$DEPLOY_PATH" =~ ^/[A-Za-z0-9/_.-]+$ || "$DEPLOY_PATH" =~ (^|/)\.(/|$) || "$DEPLOY_PATH" =~ (^|/)\.\.(/|$) ]]; then
+            echo "::error::VPS_DEPLOY_PATH must be a non-root absolute path without '.', '..', '//', or shell metacharacters."
+            exit 1
+          fi
+
+      - name: Check SSH host fingerprint configuration
+        id: check_fingerprint
+        env:
+          VPS_HOST_FINGERPRINT: ${{ secrets.VPS_HOST_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          if [[ "$VPS_HOST_FINGERPRINT" =~ [^[:space:]] ]]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Warn if SSH host fingerprint is not configured
+        if: steps.check_fingerprint.outputs.configured != 'true'
+        run: |
+          echo "::warning::VPS_HOST_FINGERPRINT secret is not set; proceeding without SSH host key pinning. Add it in repository or production environment secrets to mitigate MITM attacks."
+
+      - name: Deploy over SSH (with pinned host key fingerprint)
+        if: steps.check_fingerprint.outputs.configured == 'true'
+        uses: appleboy/ssh-action@0ff4204d59e8e51228ff73bce53f80d53301dee2 # v1.2.5
         with:
           host: ${{ secrets.VPS_HOST }}
           username: ${{ secrets.VPS_USERNAME }}
           key: ${{ secrets.VPS_SSH_KEY }}
           port: ${{ secrets.VPS_PORT || 22 }}
+          fingerprint: ${{ secrets.VPS_HOST_FINGERPRINT }}
+          envs: DEPLOY_PATH
           script: |
-            set -euo pipefail
-            DEPLOY_PATH="${{ secrets.VPS_DEPLOY_PATH || '/var/www/live-stream' }}"
+            set -eu
+            case "$DEPLOY_PATH" in
+              /|'') echo "ERROR: Invalid DEPLOY_PATH." >&2; exit 1 ;;
+              /*) ;;
+              *) echo "ERROR: DEPLOY_PATH must start with '/'." >&2; exit 1 ;;
+            esac
+            case "$DEPLOY_PATH" in
+              */..|*/../*|*/.|*/./*|*//*) echo "ERROR: DEPLOY_PATH must not contain '.', '..', or '//' path segments." >&2; exit 1 ;;
+            esac
+            NL="$(printf '\nx')"
+            NL="${NL%x}"
+            case "$DEPLOY_PATH" in
+              *"$NL"*) echo "ERROR: DEPLOY_PATH must not contain newlines." >&2; exit 1 ;;
+            esac
+            if printf '%s' "$DEPLOY_PATH" | LC_ALL=C grep -q '[^A-Za-z0-9/_.-]'; then
+              echo "ERROR: DEPLOY_PATH contains disallowed characters." >&2
+              exit 1
+            fi
+            cd "$DEPLOY_PATH"
+            git fetch origin main
+            git reset --hard origin/main
+            chmod +x deploy.sh
+            ./deploy.sh
+
+      - name: Deploy over SSH (without host key fingerprint)
+        if: steps.check_fingerprint.outputs.configured != 'true'
+        uses: appleboy/ssh-action@0ff4204d59e8e51228ff73bce53f80d53301dee2 # v1.2.5
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USERNAME }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          port: ${{ secrets.VPS_PORT || 22 }}
+          envs: DEPLOY_PATH
+          script: |
+            set -eu
+            case "$DEPLOY_PATH" in
+              /|'') echo "ERROR: Invalid DEPLOY_PATH." >&2; exit 1 ;;
+              /*) ;;
+              *) echo "ERROR: DEPLOY_PATH must start with '/'." >&2; exit 1 ;;
+            esac
+            case "$DEPLOY_PATH" in
+              */..|*/../*|*/.|*/./*|*//*) echo "ERROR: DEPLOY_PATH must not contain '.', '..', or '//' path segments." >&2; exit 1 ;;
+            esac
+            NL="$(printf '\nx')"
+            NL="${NL%x}"
+            case "$DEPLOY_PATH" in
+              *"$NL"*) echo "ERROR: DEPLOY_PATH must not contain newlines." >&2; exit 1 ;;
+            esac
+            if printf '%s' "$DEPLOY_PATH" | LC_ALL=C grep -q '[^A-Za-z0-9/_.-]'; then
+              echo "ERROR: DEPLOY_PATH contains disallowed characters." >&2
+              exit 1
+            fi
             cd "$DEPLOY_PATH"
             git fetch origin main
             git reset --hard origin/main

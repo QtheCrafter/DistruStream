@@ -16,7 +16,7 @@ export interface AdminVideoRecord {
   id: string;
   title: string;
   originalFilename: string;
-  rawFilePath: string | null;
+  hasRawFile: boolean;
   fileSizeBytes: number;
   duration: number;
   sourceWidth: number;
@@ -31,6 +31,13 @@ export interface AdminVideoRecord {
   errorLog: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface ListVideosResponse {
+  videos: AdminVideoRecord[];
+  activeProgress: TranscodeProgressPayload | null;
+  deleteRawAfterTranscode: boolean;
+  maxUploadSizeBytes?: number;
 }
 
 export interface StreamSyncPayload {
